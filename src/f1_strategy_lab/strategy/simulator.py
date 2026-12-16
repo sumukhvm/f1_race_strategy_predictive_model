@@ -1,14 +1,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import combinations
 
 import numpy as np
 import pandas as pd
 
 from f1_strategy_lab.config.settings import SimulationConfig
 
-
-F1_POINTS = {1: 25, 2: 18, 3: 15, 4: 12, 5: 10, 6: 8, 7: 6, 8: 4, 9: 2, 10: 1}
+FRESH_TYRE_OFFSET = {"SOFT": -0.5, "MEDIUM": 0.0, "HARD": 0.4}
 
 
 @dataclass(slots=True)
@@ -19,108 +19,95 @@ class StrategyCandidate:
 
 
 def generate_candidate_strategies(
-    total_laps: int,
-    compounds: list[str] | None = None,
+    total_laps: int, compounds: list[str] | None = None, minimum_stops: int = 1,
+    max_stint_laps: int | None = None,
 ) -> list[StrategyCandidate]:
-    compounds = compounds or ["SOFT", "MEDIUM", "HARD"]
-    unique = [c.upper() for c in compounds]
-
-    out: list[StrategyCandidate] = []
-
-    # One-stop options
-    for c1 in unique:
-        for c2 in unique:
-            if c1 == c2:
-                continue
-            for pit in [int(total_laps * 0.38), int(total_laps * 0.5), int(total_laps * 0.62)]:
-                out.append(
-                    StrategyCandidate(
-                        name=f"ONE_STOP_{c1}_{c2}_L{pit}",
-                        compounds=[c1, c2],
-                        pit_laps=[pit],
-                    )
-                )
-
-    # Two-stop options
-    for c1 in unique:
-        for c2 in unique:
-            for c3 in unique:
-                if len({c1, c2, c3}) < 2:
+    if total_laps < 6:
+        raise ValueError("Race must contain at least six laps")
+    if minimum_stops not in (1, 2):
+        raise ValueError("Candidate grid supports one or two minimum stops")
+    if max_stint_laps is not None and max_stint_laps < 1:
+        raise ValueError("Maximum stint length must be positive")
+    unique = list(dict.fromkeys(c.upper() for c in (compounds or ["SOFT", "MEDIUM", "HARD"])))
+    if not set(unique) <= {"SOFT", "MEDIUM", "HARD"}:
+        raise ValueError("Only dry compound simulation is supported")
+    if len(unique) < 2:
+        raise ValueError("Dry strategy grid requires at least two distinct compounds")
+    if max_stint_laps is None:
+        one_stop = [int(total_laps * f) for f in (0.25, 0.35, 0.45, 0.55, 0.65)]
+        two_stop = [(int(total_laps * first), int(total_laps * second))
+                    for first in (0.2, 0.3, 0.4) for second in (0.55, 0.65, 0.75)]
+    else:
+        one_stop = [lap for lap in range(1, total_laps)
+                    if max(lap, total_laps - lap) <= max_stint_laps]
+        two_stop = [(p1, p2) for p1, p2 in combinations(range(1, total_laps), 2)
+                    if max(p1, p2 - p1, total_laps - p2) <= max_stint_laps]
+    out = []
+    for a in unique:
+        for b in unique:
+            if a != b and minimum_stops <= 1:
+                for pit in one_stop:
+                    out.append(StrategyCandidate(f"ONE_STOP_{a}_{b}_L{pit}", [a, b], [pit]))
+            for c in unique:
+                if len({a, b, c}) < 2:
                     continue
-                pit1 = int(total_laps * 0.32)
-                pit2 = int(total_laps * 0.67)
-                out.append(
-                    StrategyCandidate(
-                        name=f"TWO_STOP_{c1}_{c2}_{c3}_L{pit1}_{pit2}",
-                        compounds=[c1, c2, c3],
-                        pit_laps=[pit1, pit2],
-                    )
-                )
-
-    dedup: dict[str, StrategyCandidate] = {c.name: c for c in out}
-    return list(dedup.values())
+                for p1, p2 in two_stop:
+                    if 0 < p1 < p2 < total_laps:
+                        out.append(StrategyCandidate(
+                            f"TWO_STOP_{a}_{b}_{c}_L{p1}_{p2}", [a, b, c], [p1, p2]
+                        ))
+    candidates = list({c.name: c for c in out}.values())
+    if not candidates:
+        raise ValueError("No feasible candidates for the supplied race constraints")
+    return candidates
 
 
 def _compound_for_lap(strategy: StrategyCandidate, lap: int) -> str:
-    if not strategy.pit_laps:
-        return strategy.compounds[0]
-    idx = 0
-    for pit in strategy.pit_laps:
-        if lap > pit:
-            idx += 1
-    idx = min(idx, len(strategy.compounds) - 1)
-    return strategy.compounds[idx]
+    return strategy.compounds[sum(lap > pit for pit in strategy.pit_laps)]
 
 
-def _simulate_single_race(
-    strategy: StrategyCandidate,
+def _tyre_cost(
+    strategy: StrategyCandidate, total_laps: int, degradation: dict[str, float]
+) -> tuple[float, float]:
+    pits = strategy.pit_laps
+    if (
+        len(strategy.compounds) != len(pits) + 1
+        or pits != sorted(set(pits))
+        or any(p <= 0 or p >= total_laps for p in pits)
+    ):
+        raise ValueError("Pit laps must be unique, ordered and inside the race")
+    if not set(strategy.compounds) <= {"SOFT", "MEDIUM", "HARD"}:
+        raise ValueError("Wet compounds require a separate crossover model")
+    wear = offset = 0.0
+    # Relative fresh-tyre offsets are explicit research assumptions, not fitted grip.
+    for start, end, compound in zip([0] + pits, pits + [total_laps], strategy.compounds):
+        length = end - start
+        wear += max(0, degradation.get(compound, 0.1)) * length * (length - 1) / 2
+        offset += FRESH_TYRE_OFFSET[compound] * length
+    return wear, offset
+
+
+def _reference_wear_per_lap(total_laps: int, medium_rate: float) -> float:
+    return medium_rate * (total_laps / 2 - 1) / 2
+
+
+def expected_clean_lap_times(
+    candidate: StrategyCandidate,
     total_laps: int,
     base_lap_time: float,
     degradation: dict[str, float],
-    fuel_load_proxy: float,
-    traffic_index: float,
-    rain_index: float,
-    cfg: SimulationConfig,
-    rng: np.random.Generator,
-) -> float:
-    race_time = 0.0
-    stint_age = 0
-    pit_set = set(strategy.pit_laps)
-
-    fuel_effect = max(0.05, min(0.3, fuel_load_proxy / max(total_laps * 0.06, 1)))
-
-    for lap in range(1, total_laps + 1):
-        if lap in pit_set:
-            pit_loss = cfg.pit_loss_seconds
-            if rng.random() < cfg.safety_car_probability:
-                pit_loss *= rng.uniform(0.55, 0.75)
-            race_time += pit_loss
-            stint_age = 0
-
-        compound = _compound_for_lap(strategy, lap)
-        deg = degradation.get(compound, 0.1)
-
-        fuel_term = -fuel_effect * (lap / total_laps) * 5.0
-        tire_term = deg * stint_age
-        traffic_term = traffic_index * rng.normal(0.1, 0.08)
-        weather_term = rain_index * rng.normal(0.25, 0.12)
-        noise = rng.normal(0.0, cfg.weather_uncertainty_seconds + cfg.traffic_uncertainty_seconds)
-
-        lap_time = base_lap_time + fuel_term + tire_term + traffic_term + weather_term + noise
-        race_time += max(lap_time, 40.0)
-        stint_age += 1
-
-    return float(race_time)
-
-
-def _simulated_points(team_race_time: float, rng: np.random.Generator) -> int:
-    rival_offsets = np.array([0.0, 4.0, 8.2, 12.0, 15.5, 19.8, 23.5, 27.0, 31.2], dtype=float)
-    rival_noise = rng.normal(0, 2.8, size=len(rival_offsets))
-    rival_times = team_race_time + rival_offsets + rival_noise
-
-    # Lower race time is better.
-    position = 1 + int(np.sum(rival_times < team_race_time))
-    return int(F1_POINTS.get(position, 0))
+    reference_medium_degradation: float,
+) -> np.ndarray:
+    """Expected pace per lap, excluding pit loss, starts and neutralisations."""
+    _tyre_cost(candidate, total_laps, degradation)
+    clean_pace = base_lap_time - _reference_wear_per_lap(total_laps, reference_medium_degradation)
+    return np.concatenate([
+        clean_pace + FRESH_TYRE_OFFSET[compound]
+        + max(0, degradation.get(compound, 0.1)) * np.arange(end - start)
+        for start, end, compound in zip(
+            [0] + candidate.pit_laps, candidate.pit_laps + [total_laps], candidate.compounds
+        )
+    ])
 
 
 def evaluate_strategies(
@@ -133,55 +120,76 @@ def evaluate_strategies(
     rain_index: float,
     cfg: SimulationConfig,
     random_state: int = 42,
+    reference_medium_degradation: float | None = None,
 ) -> pd.DataFrame:
+    if not candidates or cfg.n_simulations < 2 or not np.isfinite(base_lap_time) or base_lap_time <= 0:
+        raise ValueError("Finite pace, candidates and at least two simulations are required")
+    if total_laps < 6 or not isinstance(total_laps, int):
+        raise ValueError("Race distance must be an integer of at least six laps")
+    if not 0 <= cfg.safety_car_probability <= 1:
+        raise ValueError("Safety car probability must be between zero and one")
+    if any(not np.isfinite(v) or v < 0 for v in (
+        cfg.pit_loss_seconds, cfg.weather_uncertainty_seconds,
+        cfg.traffic_uncertainty_seconds, fuel_load_proxy, traffic_index, rain_index,
+    )):
+        raise ValueError("Simulation costs and uncertainty inputs must be finite and nonnegative")
+    if len({c.name for c in candidates}) != len(candidates):
+        raise ValueError("Candidate names must be unique")
+    if any(not np.isfinite(v) or v < 0 for v in degradation.values()):
+        raise ValueError("Degradation must be finite; use explicit defaults for missing estimates")
     rng = np.random.default_rng(random_state)
-    rows: list[dict[str, float | str]] = []
-
+    n = cfg.n_simulations
+    # Every candidate sees the same sampled race: ranking is independent of list order.
+    uncertainty = np.hypot(cfg.weather_uncertainty_seconds, cfg.traffic_uncertainty_seconds)
+    uncertainty *= (
+        1 + 0.1 * max(0, traffic_index) + 0.25 * max(0, rain_index) + 0.05 * max(0, fuel_load_proxy)
+    )
+    noise = rng.normal(0, uncertainty * np.sqrt(total_laps), n)
+    wear_scale = rng.lognormal(-0.5 * 0.15**2, 0.15, n)
+    safety_start = rng.integers(1, total_laps + 1, n)
+    safety_active = rng.random(n) < cfg.safety_car_probability
+    safety_duration = rng.integers(3, 7, n)
+    pit_factor = rng.uniform(0.55, 0.75, n)
+    # The pace target already includes normal fuel/tyre load. Centre wear on a
+    # fixed reference so it isn't counted twice in absolute race-time estimates.
+    reference_rate = (
+        degradation.get("MEDIUM", 0.1)
+        if reference_medium_degradation is None
+        else reference_medium_degradation
+    )
+    if not np.isfinite(reference_rate) or reference_rate < 0:
+        raise ValueError("Reference medium degradation must be finite and nonnegative")
+    reference_wear = _reference_wear_per_lap(total_laps, reference_rate) * total_laps
+    rows = []
     for candidate in candidates:
-        samples = np.array(
-            [
-                _simulate_single_race(
-                    strategy=candidate,
-                    total_laps=total_laps,
-                    base_lap_time=base_lap_time,
-                    degradation=degradation,
-                    fuel_load_proxy=fuel_load_proxy,
-                    traffic_index=traffic_index,
-                    rain_index=rain_index,
-                    cfg=cfg,
-                    rng=rng,
-                )
-                for _ in range(cfg.n_simulations)
-            ],
-            dtype=float,
-        )
-
-        points = np.array([_simulated_points(t, rng=rng) for t in samples], dtype=float)
-        p10 = float(np.percentile(samples, 10))
-        p90 = float(np.percentile(samples, 90))
-        expected = float(np.mean(samples))
-        robustness = p90 - p10
-        win_prob = float(np.mean(points >= 25))
-        expected_points = float(np.mean(points))
-        score = expected_points - 0.02 * robustness
-
+        wear, offset = _tyre_cost(candidate, total_laps, degradation)
+        samples = base_lap_time * total_laps + (wear - reference_wear) * wear_scale + offset + noise
+        for pit in candidate.pit_laps:
+            under_sc = (
+                safety_active & (pit >= safety_start) & (pit < safety_start + safety_duration)
+            )
+            samples = samples + cfg.pit_loss_seconds * np.where(under_sc, pit_factor, 1.0)
+        expected = float(samples.mean())
+        p10, p90 = np.percentile(samples, [10, 90])
+        spread = float(p90 - p10)
         rows.append(
             {
                 "strategy": candidate.name,
                 "stops": len(candidate.pit_laps),
                 "compounds": "->".join(candidate.compounds),
-                "pit_laps": ",".join(str(x) for x in candidate.pit_laps),
+                "pit_laps": ",".join(map(str, candidate.pit_laps)),
                 "expected_race_time": expected,
-                "p10_time": p10,
-                "p90_time": p90,
-                "robustness_window": robustness,
-                "win_probability": win_prob,
-                "expected_points": expected_points,
-                "strategy_score": score,
+                "p10_time": float(p10),
+                "p90_time": float(p90),
+                "robustness_window": spread,
+                "win_probability": np.nan,
+                "strategy_score": -expected - 0.02 * spread,
             }
         )
-
-    frame = pd.DataFrame(rows)
-    return frame.sort_values(by=["strategy_score", "expected_race_time"], ascending=[False, True]).reset_index(
-        drop=True
+    return (
+        pd.DataFrame(rows)
+        .sort_values(
+            ["strategy_score", "expected_race_time", "strategy"], ascending=[False, True, True]
+        )
+        .reset_index(drop=True)
     )

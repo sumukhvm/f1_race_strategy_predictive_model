@@ -82,3 +82,30 @@ def test_build_payload_from_locked_snapshot(tmp_path: Path) -> None:
     assert payload["source"]["mode"] == "locked"
     assert payload["round_validation"]["all_rounds_present"] is True
     assert payload["top_rounds"][0]["event_name"] == "Bahrain Grand Prix"
+
+
+def test_missing_artifact_cannot_fall_back_to_another_run(tmp_path, monkeypatch):
+    import pytest
+
+    _write_basic_run(tmp_path / "reports")
+    empty = tmp_path / "new-run"
+    empty.mkdir()
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(FileNotFoundError):
+        build_dashboard_payload(snapshot_dir=empty)
+
+
+def test_incomplete_verified_run_cannot_be_exported(tmp_path):
+    import pytest
+
+    _write_basic_run(tmp_path)
+    (tmp_path / "retraining_status.json").write_text('{"state":"collecting"}')
+    with pytest.raises(ValueError, match="incomplete"):
+        build_dashboard_payload(snapshot_dir=tmp_path)
+
+
+def test_nonfinite_csv_values_become_json_null():
+    from f1_strategy_lab.dashboard.server import _to_float
+
+    assert _to_float("nan") is None
+    assert _to_float("inf") is None

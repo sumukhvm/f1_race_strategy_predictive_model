@@ -68,7 +68,9 @@ def get_weather_features(
     event_datetime: datetime,
     weather_cache_dir: str,
 ) -> dict[str, float]:
-    cache_path = Path(weather_cache_dir) / f"{event_datetime.year}_{event_name.replace(' ', '_')}.json"
+    cache_path = (
+        Path(weather_cache_dir) / f"{event_datetime.year}_{event_name.replace(' ', '_')}.json"
+    )
     cached = load_json(cache_path)
     payload: dict[str, Any] | None = cached
 
@@ -113,4 +115,28 @@ def get_weather_features(
         "weather_precip_mm": pick("precipitation", default["weather_precip_mm"]),
         "weather_wind_kmh": pick("windspeed_10m", default["weather_wind_kmh"]),
         "weather_pressure_hpa": pick("surface_pressure", default["weather_pressure_hpa"]),
+    }
+
+
+def session_weather_features(session: Any) -> dict[str, float]:
+    """Only observations available in qualifying, never future race weather."""
+    fields = {
+        "AirTemp": "weather_temp_c",
+        "Humidity": "weather_humidity",
+        "WindSpeed": "weather_wind_ms",
+        "Pressure": "weather_pressure_hpa",
+        "TrackTemp": "weather_track_temp_c",
+        "Rainfall": "weather_rain_observed",
+    }
+    import pandas as pd
+
+    try:
+        weather = session.weather_data
+    except Exception:
+        weather = pd.DataFrame()
+    return {
+        feature: float(pd.to_numeric(weather[col], errors="coerce").median())
+        if col in weather and len(weather)
+        else float("nan")
+        for col, feature in fields.items()
     }

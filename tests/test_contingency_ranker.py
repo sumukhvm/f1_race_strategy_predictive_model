@@ -39,4 +39,5 @@ def test_contingency_ranker_produces_scores() -> None:
 
     assert "contingency_rank_score" in ranked.ranked.columns
     assert len(ranked.ranked) == len(frame)
-    assert ranked.metrics["mae"] >= 0.0
+    assert ranked.metrics["scenario_count"] == 4
+    assert (ranked.ranked["worst_case_regret_sec"] >= 0).all()

@@ -10,7 +10,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from f1_strategy_lab.dashboard.server import _dashboard_html, build_dashboard_payload
+from f1_strategy_lab.dashboard.server import _dashboard_html, build_dashboard_payload  # noqa: E402
 
 
 def _vercel_config() -> dict[str, object]:
@@ -58,6 +58,19 @@ def main() -> None:
         print(f"[WARN] Could not generate fresh payload; using existing payload file: {exc}")
         payload = json.loads(payload_path.read_text(encoding="utf-8"))
 
+    # Publish only the data contract needed by the browser, never local paths.
+    payload = {
+        "strategy_rows": payload.get("strategy_rows", []),
+        "evidence": {
+            key: (payload.get("evidence") or {}).get(key)
+            for key in ("artifact_integrity_passed", "selected_algorithm", "holdout_year",
+                        "baseline_improvement_supported", "strategy_effectiveness_validated")
+        },
+        "championship": {
+            key: payload.get("championship", {}).get(key)
+            for key in ("used_synthetic_training", "used_synthetic_inference")
+        },
+    }
     (out_dir / "index.html").write_text(_dashboard_html(), encoding="utf-8")
     payload_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     (out_dir / "vercel.json").write_text(json.dumps(_vercel_config(), indent=2), encoding="utf-8")
@@ -65,7 +78,7 @@ def main() -> None:
     print("Static site export complete")
     print(f"Output dir: {out_dir}")
     print(f"Payload rows: {len(payload.get('strategy_rows', []))}")
-    print("Deploy from output dir with: vercel --prod")
+    print("Deploy from the repository root with: vercel --prod")
 
 
 if __name__ == "__main__":

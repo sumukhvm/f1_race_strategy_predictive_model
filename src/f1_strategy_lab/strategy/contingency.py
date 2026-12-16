@@ -144,12 +144,14 @@ def evaluate_strategies_with_contingencies(
 
 def contingency_reason_from_row(row: pd.Series) -> str:
     scenario_to_reason = {
-        "weather_change": "Weather change or sudden rain",
+        "weather_change": "Higher tyre wear and weather uncertainty (dry conditions)",
         "engine_conservation": "Engine reliability concern",
         "driver_error_recovery": "Driver error recovery",
         "race_chaos": "Safety car or race chaos",
     }
 
+    if row.get("preferred_scenario") in scenario_to_reason:
+        return scenario_to_reason[row["preferred_scenario"]]
     score_cols = {k: f"{k}_strategy_score" for k in scenario_to_reason}
     available = {k: float(row.get(col, float("-inf"))) for k, col in score_cols.items()}
     best = max(available, key=available.get)

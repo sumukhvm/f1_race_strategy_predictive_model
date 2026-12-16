@@ -1,0 +1,38 @@
+{
+  "source_2025": "https://huggingface.co/buckets/tracinginsights/2025/resolve",
+  "2025_coverage": {
+    "scored": 15,
+    "excluded": 6,
+    "pending": 0
+  },
+  "metrics": {
+    "2025": {
+      "weekend_wear_reference": {
+        "mae_sec": 117.40772682435963,
+        "bias_sec": 55.36915041512189,
+        "races": 15
+      },
+      "fixed_wear_reference": {
+        "mae_sec": 110.3932448984174,
+        "bias_sec": 68.02034158362312,
+        "races": 15
+      },
+      "practice_when_qualifying_missing": {
+        "mae_sec": 59.98434489841738,
+        "bias_sec": 17.61144158362311,
+        "races": 15
+      },
+      "practice_also_when_qualifying_history_sparse": {
+        "mae_sec": 63.699785228060605,
+        "bias_sec": 35.07186380584538,
+        "races": 15
+      },
+      "practice_cap_when_qualifying_history_sparse": {
+        "mae_sec": 58.62210045397299,
+        "bias_sec": 16.249197139178722,
+        "races": 15
+      }
+    }
+  },
+  "historical_medium_reference": 0.0049769585253455
+}

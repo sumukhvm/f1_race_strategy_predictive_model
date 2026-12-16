@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -7,7 +9,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from f1_strategy_lab.data.weather import get_weather_features
+from f1_strategy_lab.data.weather import session_weather_features
 
 try:
     import fastf1
@@ -23,20 +25,13 @@ TESTING_SESSION_CANDIDATES: tuple[tuple[int, int], ...] = (
     (1, 1),
     (1, 2),
     (1, 3),
-    (2, 1),
-    (2, 2),
-    (2, 3),
 )
 
 
 def _is_rate_limit_error(exc: Exception) -> bool:
     name = exc.__class__.__name__.lower()
     msg = str(exc).lower()
-    return (
-        "ratelimit" in name
-        or "rate limit" in msg
-        or "500 calls/h" in msg
-    )
+    return "ratelimit" in name or "rate limit" in msg or "500 calls/h" in msg
 
 
 def _require_fastf1() -> None:
@@ -72,15 +67,26 @@ def _filter_team_driver(laps: pd.DataFrame, team: str, driver: str) -> pd.DataFr
         else:
             team_norm = _normalize_team(team_upper)
             team_norm_series = team_series.str.replace(r"[^A-Z0-9]+", "", regex=True)
-            contains_mask = team_series.str.contains(team_upper, regex=False) | team_norm_series.str.contains(
-                team_norm, regex=False
-            )
+            contains_mask = team_series.str.contains(
+                team_upper, regex=False
+            ) | team_norm_series.str.contains(team_norm, regex=False)
             out = out[contains_mask]
     if "Driver" in out.columns and driver:
         out = out[out["Driver"].astype(str).str.upper() == driver.upper()]
     out = out[out["LapTime"].notna()]
     if "IsAccurate" in out.columns:
         out = out[out["IsAccurate"] == True]  # noqa: E712
+    for col in ("PitInTime", "PitOutTime"):
+        if col in out:
+            out = out[out[col].isna()]
+    if "Deleted" in out:
+        out = out[~out["Deleted"].fillna(False).astype(bool)]
+    if "TrackStatus" in out:
+        out = out[out["TrackStatus"].astype(str) == "1"]
+    if "Compound" in out:
+        out = out[out["Compound"].isin(["SOFT", "MEDIUM", "HARD"])]
+    if "LapNumber" in out:
+        out = out.sort_values("LapNumber")
     return out
 
 
@@ -89,24 +95,32 @@ def _estimate_tire_degradation(laps: pd.DataFrame) -> dict[str, float]:
     if laps.empty or "Compound" not in laps.columns:
         return deg
 
-    laps = laps.copy()
-    laps["lap_sec"] = _lap_seconds(laps["LapTime"])
-    compounds = {"SOFT": "deg_soft", "MEDIUM": "deg_medium", "HARD": "deg_hard"}
-
-    for compound, out_key in compounds.items():
-        comp_laps = laps[laps["Compound"].astype(str).str.upper() == compound]
-        if len(comp_laps) < 5:
-            continue
-
-        if "TireLife" in comp_laps.columns and comp_laps["TireLife"].notna().sum() >= 5:
-            x = comp_laps["TireLife"].astype(float).to_numpy()
-        else:
-            x = np.arange(len(comp_laps), dtype=float)
-        y = comp_laps["lap_sec"].to_numpy(dtype=float)
-
-        slope = float(np.polyfit(x, y, 1)[0])
-        deg[out_key] = max(slope, 0.0)
-
+    if "TyreLife" not in laps or "Stint" not in laps:
+        return deg
+    work = laps.copy()
+    work["lap_sec"] = _lap_seconds(work["LapTime"])
+    for compound, out_key in {
+        "SOFT": "deg_soft",
+        "MEDIUM": "deg_medium",
+        "HARD": "deg_hard",
+    }.items():
+        slopes = []
+        for _, stint in work[work["Compound"] == compound].groupby("Stint"):
+            stint = stint.dropna(subset=["TyreLife", "lap_sec"])
+            if len(stint) < 5 or stint["TyreLife"].nunique() < 4:
+                continue
+            # Pairwise median slope reduces sensitivity to traffic and cooldown laps.
+            x = stint["TyreLife"].to_numpy(float)
+            y = stint["lap_sec"].to_numpy(float)
+            dx = x[:, None] - x[None, :]
+            dy = y[:, None] - y[None, :]
+            valid = dx > 0
+            slope = float(np.median(dy[valid] / dx[valid]))
+            if np.isfinite(slope):
+                slopes.append(slope)
+        if slopes:
+            # Net observed slope still combines tyre wear and fuel burn.
+            deg[out_key] = float(np.clip(np.median(slopes), 0.0, 0.6))
     return deg
 
 
@@ -145,7 +159,7 @@ def _session_features(session: Any, team: str, driver: str, prefix: str) -> dict
     lap_sec = _lap_seconds(laps["LapTime"])
     deg = _estimate_tire_degradation(laps)
     return {
-        f"{prefix}_avg_lap_sec": float(lap_sec.mean()),
+        f"{prefix}_avg_lap_sec": float(lap_sec.median()),
         f"{prefix}_best_lap_sec": float(lap_sec.min()),
         f"{prefix}_fuel_load_proxy": _estimate_fuel_load_proxy(laps),
         f"{prefix}_deg_soft": deg["deg_soft"],
@@ -164,7 +178,9 @@ def _race_targets(race_session: Any, team: str, driver: str) -> dict[str, float]
     if results is not None and not results.empty:
         row = results[results["Abbreviation"].astype(str).str.upper() == driver.upper()]
         if row.empty and "TeamName" in results.columns:
-            team_rows = results[results["TeamName"].astype(str).str.upper().str.contains(team.upper())]
+            team_rows = results[
+                results["TeamName"].astype(str).str.upper().str.contains(team.upper())
+            ]
             if not team_rows.empty:
                 row = team_rows.iloc[[0]]
         if not row.empty:
@@ -174,7 +190,7 @@ def _race_targets(race_session: Any, team: str, driver: str) -> dict[str, float]
                 points = float(row.iloc[0]["Points"])
 
     return {
-        "target_race_pace": float(lap_sec.mean()) if not lap_sec.empty else np.nan,
+        "target_race_pace": float(lap_sec.median()) if not lap_sec.empty else np.nan,
         "target_finish_position": finish_position,
         "target_points": points,
     }
@@ -213,7 +229,8 @@ def _testing_baseline_features(year: int, team: str, driver: str) -> dict[str, f
     }
     collected: list[dict[str, float]] = []
 
-    for test_number, session_number in TESTING_SESSION_CANDIDATES:
+    candidates = TESTING_SESSION_CANDIDATES + (((2, 1), (2, 2), (2, 3)) if year == 2022 else ())
+    for test_number, session_number in candidates:
         try:
             session = _load_testing_session(year, test_number, session_number)
         except Exception as exc:
@@ -241,7 +258,7 @@ def _testing_baseline_features(year: int, team: str, driver: str) -> dict[str, f
         deg = _estimate_tire_degradation(laps)
         collected.append(
             {
-                "avg_lap_sec": float(lap_sec.mean()),
+                "avg_lap_sec": float(lap_sec.median()),
                 "best_lap_sec": float(lap_sec.min()),
                 "fuel_load_proxy": _estimate_fuel_load_proxy(laps),
                 "deg_soft": deg["deg_soft"],
@@ -271,17 +288,19 @@ def _testing_baseline_features(year: int, team: str, driver: str) -> dict[str, f
     return out
 
 
-def _choose_practice_session(year: int, event_name: str) -> Any:
+def _choose_practice_session(year: int, event_name: str, cutoff: Any = None) -> Any:
     for name in ["FP2", "FP3", "FP1"]:
         try:
-            return _load_session(year, event_name, name)
+            session = fastf1.get_session(year, event_name, name)
+            if cutoff is not None and pd.Timestamp(session.date) > pd.Timestamp(cutoff):
+                continue
+            session.load(laps=True, telemetry=False, weather=True, messages=False)
+            if len(session.laps):
+                return session
         except Exception as exc:
             if _is_rate_limit_error(exc):
-                raise FastF1RateLimitError(
-                    f"FastF1 rate limit reached while loading {year} {event_name} {name}"
-                ) from exc
-            continue
-    raise RuntimeError(f"No practice session available for {year} {event_name}")
+                raise FastF1RateLimitError(str(exc)) from exc
+    raise RuntimeError(f"No pre-qualifying practice available for {year} {event_name}")
 
 
 def _event_datetime_from_schedule(schedule_row: pd.Series) -> datetime:
@@ -296,7 +315,7 @@ def _cv_features_for_event(
     year: int,
     cv_features_by_event: dict[str, dict[str, float]] | None,
 ) -> dict[str, float]:
-    defaults = {"cv_traffic_index": 0.5, "cv_grip_index": 1.0, "cv_rain_index": 0.05}
+    defaults = {"cv_traffic_index": np.nan, "cv_grip_index": np.nan, "cv_rain_index": np.nan}
     if not cv_features_by_event:
         return defaults
 
@@ -323,8 +342,8 @@ def build_event_feature_row(
     testing_features: dict[str, float] | None = None,
     include_targets: bool = True,
 ) -> dict[str, Any]:
-    practice = _choose_practice_session(year, event_name)
     quali = _load_session(year, event_name, "Q")
+    practice = _choose_practice_session(year, event_name, cutoff=quali.date)
 
     row: dict[str, Any] = {
         "year": year,
@@ -337,12 +356,25 @@ def build_event_feature_row(
     row.update(_session_features(quali, team=team, driver=driver, prefix="quali"))
     if testing_features:
         row.update(testing_features)
-    row.update(get_weather_features(event_name, event_datetime, weather_cache_dir))
+    row.update(session_weather_features(quali))
+    row["practice_session"] = practice.name
+    row["prediction_cutoff"] = str(quali.date)
+    row["weather_source"] = "qualifying_observed_not_race_forecast"
+    row["data_source"] = "fastf1"
+    clean_practice = _filter_team_driver(practice.laps, team, driver)
+    clean_quali = _filter_team_driver(quali.laps, team, driver)
+    row["practice_laps_used"] = len(clean_practice)
+    row["quali_laps_used"] = len(clean_quali)
+    if clean_practice.empty and clean_quali.empty:
+        raise RuntimeError("No usable dry pre-race laps for selected team and driver")
     row.update(_cv_features_for_event(event_name, year, cv_features_by_event))
 
     if include_targets:
         race = _load_session(year, event_name, "R")
         row.update(_race_targets(race, team=team, driver=driver))
+        row["target_laps_used"] = len(_filter_team_driver(race.laps, team, driver))
+        if row["target_laps_used"] < 5:
+            raise RuntimeError("Fewer than five clean dry race laps; dry-pace target unavailable")
 
     return row
 
@@ -363,6 +395,23 @@ def get_event_schedule(year: int, cache_dir: str) -> pd.DataFrame:
     return schedule
 
 
+FEATURE_SCHEMA = "clean-dry-v2"
+
+
+def _cached_event_row(cache_dir: str, **kwargs: Any) -> dict[str, Any]:
+    identity = {"schema": FEATURE_SCHEMA, **kwargs}
+    digest = hashlib.sha256(json.dumps(identity, sort_keys=True, default=str).encode()).hexdigest()
+    path = Path(cache_dir) / "feature_rows" / f"{digest}.json"
+    if path.exists():
+        return json.loads(path.read_text())
+    row = build_event_feature_row(**kwargs)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(row, default=str))
+    tmp.replace(path)
+    return row
+
+
 def build_training_dataset(
     years: list[int],
     team: str,
@@ -374,6 +423,7 @@ def build_training_dataset(
 ) -> pd.DataFrame:
     setup_fastf1_cache(fastf1_cache_dir)
     rows: list[dict[str, Any]] = []
+    exclusions = []
     rate_limited = False
 
     for year in years:
@@ -397,7 +447,8 @@ def build_training_dataset(
             event_name = str(event["EventName"])
             event_dt = _event_datetime_from_schedule(event)
             try:
-                row = build_event_feature_row(
+                row = _cached_event_row(
+                    cache_dir=fastf1_cache_dir,
                     year=year,
                     event_name=event_name,
                     team=team,
@@ -413,14 +464,19 @@ def build_training_dataset(
                 if _is_rate_limit_error(exc):
                     print(
                         f"[WARN] FastF1 rate limit reached at {year} {event_name}. "
-                        "Returning partial training dataset from cached progress."
+                        "Saving progress; no partial model will be fitted."
                     )
                     rate_limited = True
                     break
+                exclusions.append({"year": year, "event": event_name, "reason": str(exc)})
                 print(f"[WARN] Skipping {year} {event_name}: {exc}")
         if rate_limited:
             break
 
+    if rate_limited:
+        raise FastF1RateLimitError(
+            "Training acquisition interrupted by API quota; completed event features are cached. Rerun after reset."
+        )
     frame = pd.DataFrame(rows)
     if frame.empty:
         if rate_limited:
@@ -431,6 +487,7 @@ def build_training_dataset(
         return frame
 
     frame = frame.dropna(subset=["target_race_pace"]).reset_index(drop=True)
+    frame.attrs["exclusions"] = exclusions
     return frame
 
 
@@ -450,11 +507,13 @@ def build_prerace_dataset(
         testing_features = _testing_baseline_features(year=year, team=team, driver=driver)
 
     rows: list[dict[str, Any]] = []
+    exclusions = []
     for _, event in schedule.iterrows():
         event_name = str(event["EventName"])
         event_dt = _event_datetime_from_schedule(event)
         try:
-            row = build_event_feature_row(
+            row = _cached_event_row(
+                cache_dir=fastf1_cache_dir,
                 year=year,
                 event_name=event_name,
                 team=team,
@@ -472,6 +531,9 @@ def build_prerace_dataset(
                     f"FastF1 rate limit reached while loading pre-race data for {year} {event_name}. "
                     "Wait for hourly reset and rerun."
                 ) from exc
+            exclusions.append({"year": year, "event": event_name, "reason": str(exc)})
             print(f"[WARN] Pre-race row skipped for {year} {event_name}: {exc}")
 
-    return pd.DataFrame(rows)
+    frame = pd.DataFrame(rows)
+    frame.attrs["exclusions"] = exclusions
+    return frame

@@ -1,0 +1,20 @@
+{
+  "coverage": {
+    "scored": 18,
+    "excluded": 2
+  },
+  "groups": {
+    "natural": {
+      "races": 2,
+      "before_mae_sec_per_lap": 5.347999999999985,
+      "after_mae_sec_per_lap": 0.44258333333333866,
+      "improved_races": 2
+    },
+    "masked": {
+      "races": 16,
+      "before_mae_sec_per_lap": 5.96815624999999,
+      "after_mae_sec_per_lap": 1.193166666666662,
+      "improved_races": 16
+    }
+  }
+}

@@ -8,7 +8,11 @@ from f1_strategy_lab.config.settings import load_config
 from f1_strategy_lab.pipeline import run_season_pipeline
 
 
-def test_pipeline_runs_with_synthetic_fallback(tmp_path: Path) -> None:
+def test_pipeline_runs_with_synthetic_fallback(tmp_path: Path, monkeypatch) -> None:
+    def unavailable(**kwargs):
+        raise RuntimeError("Offline fixture")
+
+    monkeypatch.setattr("f1_strategy_lab.pipeline.build_prerace_dataset", unavailable)
     cfg = load_config("configs/mclaren_2025.yaml")
     cfg.training_years = []
     cfg.target_year = 2025
